@@ -59,13 +59,14 @@ You're done! Acubot now understands your customization.
 
 ## What Gets Extracted
 
-The utility reads your `project.xml` and extracts:
+The utility reads your `project.xml` and deeply scans any custom `.aspx` files to extract:
 
 | Section | What It Captures |
 |---------|-----------------|
-| **Custom Screens & Pages** | All custom ASPX pages and their URL paths |
+| **Custom Screens & UI Interfaces** | All custom ASPX pages, URL paths, Backend Graphs (BLCs), Tabs, and Toolbar Actions |
+| **UI Fields & Mappings** | Deep extraction of UI fields from the ASPX, mapped to their human-readable Display Names from the XML |
 | **Database Schema Changes** | New tables and fields (DAC extensions) with data types |
-| **Screen Automations & Fields** | How custom fields map to specific screens |
+| **Screen Automations & Backend** | How custom fields map to specific backend objects |
 | **Source Files** | DLLs, C# files, and ASPX pages included in the package |
 | **Generic Inquiries & Events** | GIs and Business Events defined in the project |
 
@@ -80,20 +81,22 @@ The utility reads your `project.xml` and extracts:
 ```markdown
 # Acumatica Customization Specification: ZWFinancialPeriodCloseTool
 
-## 1. Custom Screens & Pages
-- **Screen URL/Path:** ~/pages/zw/zwfc1000.aspx
-- **Screen URL/Path:** ~/pages/zw/zwfc1010.aspx
+## 1. Custom Screens & UI Interfaces
+### Screen: ZWFC1010
+- **URL Path:** ~/pages/zw/zwfc1010.aspx
+- **Backend Graph (BLC):** `ZWFTPlanConfigurationMaint`
+- **Tabs:** Document Settings, Advanced
+- **Toolbar Actions / Commands:** `Save`, `AutomaticaTaskGeneration`
+- **UI Fields (Extracted from screen):**
+  - Plan ID (`UsrPlanID`)
+  - Plan Name (`UsrPlanName`)
+  - Status (`Status`)
 
 ## 2. Database Schema Changes
 ### Table: CRActivity
 - Field: `UsrTaskID` (Type: string)
 - Field: `UsrPlanID` (Type: string)
 - Field: `UsrBranchID` (Type: int)
-
-## 3. Screen Automations & Fields
-### Screen: CR306020
-- Plan ID (`UsrPlanID`) in `PX.Objects.CR.CRActivity`
-- Branch (`UsrBranchID`) in `PX.Objects.CR.CRActivity`
 
 ...
 ```
@@ -126,13 +129,15 @@ Then upload all the generated `Spec_*.md` files to Acubot. Each customization's 
 
 ## How It Works (Technical Details)
 
-The script uses Python's built-in `xml.etree.ElementTree` to parse the Acumatica customization `project.xml`. Specifically, it uses XPath selectors to extract:
+The script uses a hybrid parsing approach:
 
-- `.//Page` → Custom screen definitions and routing paths
-- `.//Table` + `.//Column` → DAC extensions and database field definitions
-- `.//Automation` + `.//Field` → UI field mappings to specific screens
-- `.//File` → Embedded source files (DLLs, ASPX, C#)
-- `.//row[@Name]` → Generic Inquiries and Business Events
+1. **Deep UI Parsing**: It uses regular expressions to scan the physical `.aspx` files in the package to extract precise UI structure (`PXDataSource`, `PXTabItem`, `DataField`, `PXToolBarButton`).
+2. **XML Cross-Referencing**: It uses Python's built-in `xml.etree.ElementTree` to parse the Acumatica customization `project.xml` using XPath selectors:
+   - `.//Page` → Custom screen definitions and routing paths
+   - `.//Table` + `.//Column` → DAC extensions and database field definitions
+   - `.//Automation` + `.//Field` → UI field mappings to resolve raw fields into human-readable names
+   - `.//File` → Embedded source files (DLLs, ASPX, C#)
+   - `.//row[@Name]` → Generic Inquiries and Business Events
 
 The output is intentionally structured as Markdown headings and bullet points — this format is optimized for Acubot's AI extraction pipeline, which processes the document into a searchable knowledge graph.
 
