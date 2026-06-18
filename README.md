@@ -49,8 +49,8 @@ That's it. The script will:
 ### Step 3: Upload to Acubot
 
 1. Open [Acubot](https://acubot.zingworks.com)
-2. Click the **Attach File** button in the chat input, or switch to the **Customizations** tab
-3. Upload the generated `Spec_*.md` file
+2. Switch to the **Customizations** tab.
+3. Upload the generated `Spec_*.md` file choosing the "Curated Document" method.
 4. Wait for processing to complete (usually under a minute)
 
 You're done! Acubot now understands your customization.
