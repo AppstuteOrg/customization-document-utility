@@ -31,7 +31,9 @@ def _parse_aspx_ui(aspx_path: str) -> dict:
         "graph": "Unknown",
         "tabs": [],
         "fields": [],
-        "actions": []
+        "actions": [],
+        "containers": [],
+        "aliases": []
     }
     
     try:
@@ -60,6 +62,26 @@ def _parse_aspx_ui(aspx_path: str) -> dict:
         actions = callbacks + toolbar_btns
         if actions:
             ui_data["actions"] = sorted(list(set(actions)))
+            
+        # 5. UI Containers & Layouts
+        form_views = re.findall(r'<px:PXFormView[^>]*Caption="([^"]+)"', content, re.IGNORECASE)
+        grids = re.findall(r'<px:PXGrid[^>]*Caption="([^"]+)"', content, re.IGNORECASE)
+        panels = re.findall(r'<px:PXPanel[^>]*Caption="([^"]+)"', content, re.IGNORECASE)
+        form_ids = re.findall(r'<px:PXFormView[^>]*ID="([^"]+)"', content, re.IGNORECASE)
+        grid_ids = re.findall(r'<px:PXGrid[^>]*ID="([^"]+)"', content, re.IGNORECASE)
+        
+        containers = sorted(list(set(form_views + grids + panels + [f"Form: {fid}" for fid in form_ids] + [f"Grid: {gid}" for gid in grid_ids])))
+        if containers:
+            ui_data["containers"] = containers
+            
+        # 6. Alias Keywords for Natural Language Retrieval
+        aliases = set()
+        for fld in ui_data["fields"]:
+            parts = re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\W|$)|\d+', fld)
+            aliases.update(w.lower() for w in parts if len(w) > 2)
+        for tb in ui_data["tabs"] + [c.split(": ")[-1] for c in containers]:
+            aliases.update(w.lower() for w in re.findall(r'\w+', tb) if len(w) > 2)
+        ui_data["aliases"] = sorted(list(aliases))
             
     except Exception as e:
         print(f"Warning: Failed to parse ASPX file {aspx_path}: {e}")
@@ -94,6 +116,78 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
             if field_name and display_name:
                 automation_fields[screen_id][field_name] = display_name
 
+    # ── Universal XML Scanner for Screen Metadata, Workflow Rules & Security Rights ──
+    screen_titles = {}
+    screen_workflows = {}
+    screen_security = {}
+    rights_map = {"0": "Revoked (No Access)", "1": "View Only", "2": "Edit", "3": "Insert", "4": "Delete / Granted (Full Access)"}
+
+    def _crawl_xml_node(node, current_screen=""):
+        s_id = (node.get("ScreenID") or node.get("screenID") or node.get("Screen") or node.get("screen") or node.get("NodeID") or "").upper()
+        active_screen = s_id if (s_id and len(s_id) >= 6) else current_screen
+        tag_lower = node.tag.split('}')[-1].lower()
+
+        # Extract Title / Description
+        title = node.get("Title") or node.get("title") or node.get("Description") or node.get("description") or ""
+        if active_screen and title and len(title) > 3 and not title.startswith("Screen ") and not title.startswith("AR") and not title.startswith("SO") and not title.startswith("NV"):
+            if active_screen not in screen_titles or len(title) > len(screen_titles[active_screen]):
+                screen_titles[active_screen] = title
+        elif active_screen and title and active_screen not in screen_titles:
+            screen_titles[active_screen] = title
+
+        # Extract Security / Role Access Rights
+        if any(sec in tag_lower for sec in ("sitemapsecurity", "sitemapnodesecurity", "accessright", "role", "sitemaprole", "securityrole", "screenwithrights", "rolesingraph")):
+            r_name = node.get("RoleName") or node.get("roleName") or node.get("Role") or node.get("Name") or "All Roles"
+            r_val = node.get("Rights") or node.get("rights") or node.get("AccessRights") or node.get("Permission") or node.get("AccessRight")
+            if active_screen and (r_name != "All Roles" or r_val):
+                r_label = rights_map.get(str(r_val), str(r_val) if r_val else "Assigned")
+                entry = f"  - Role: **`{r_name}`** | Access Right: **{r_label}**"
+                if entry not in screen_security.setdefault(active_screen, []):
+                    screen_security[active_screen].append(entry)
+
+        # Extract Workflow State Restrictions & UI Automation Rules
+        if any(wf in tag_lower for wf in ("workflow", "state", "transition", "stateproperty", "stateaction", "fieldstate", "automation", "step", "rule", "condition")):
+            if active_screen:
+                state_name = node.get("StateID") or node.get("stateID") or node.get("StateName") or node.get("stateName") or node.get("State") or node.get("TargetState")
+                action_name = node.get("ActionName") or node.get("actionName") or node.get("Action") or node.get("Command")
+                field_name = node.get("FieldName") or node.get("fieldName") or node.get("Field") or node.get("ObjectName")
+                is_hidden = node.get("IsHidden") or node.get("isHidden") or node.get("Hidden")
+                is_disabled = node.get("IsDisabled") or node.get("isDisabled") or node.get("Disabled")
+                is_required = node.get("IsRequired") or node.get("isRequired") or node.get("Required")
+
+                parts = []
+                if state_name:
+                    parts.append(f"State: `{state_name}`")
+                if action_name:
+                    parts.append(f"Action: `{action_name}`")
+                if field_name:
+                    parts.append(f"Field: `{field_name}`")
+                if str(is_hidden).lower() == "true":
+                    parts.append("**Hidden**")
+                elif str(is_hidden).lower() == "false":
+                    parts.append("Visible (Override)")
+                if str(is_disabled).lower() == "true":
+                    parts.append("**Disabled**")
+                if str(is_required).lower() == "true":
+                    parts.append("**Required**")
+
+                if len(parts) >= 2:
+                    rule_str = "  - " + " | ".join(parts)
+                    if rule_str not in screen_workflows.setdefault(active_screen, []):
+                        screen_workflows[active_screen].append(rule_str)
+
+        for child in node:
+            _crawl_xml_node(child, active_screen)
+
+    for dp, _, fns in os.walk(base_dir):
+        for fn in fns:
+            if fn.lower().endswith(".xml"):
+                try:
+                    xml_t = ET.parse(os.path.join(dp, fn))
+                    _crawl_xml_node(xml_t.getroot())
+                except Exception:
+                    pass
+
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(f"# Acumatica Customization Specification: {project_name}\n\n")
         f.write(
@@ -104,6 +198,7 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
 
         # ── 1. Custom Screens & UI Extensibility ─────────────────────────────
         f.write("## 1. Custom Screens & UI Interfaces\n")
+        all_processed_screens = set()
         pages = root.findall(".//Page")
         if pages:
             for p in pages:
@@ -112,8 +207,11 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
                 # Extract screen ID from path (e.g. ~/pages/zw/zwfc1010.aspx -> ZWFC1010)
                 screen_id_match = re.search(r'([a-zA-Z0-9]+)\.aspx$', url_path, re.IGNORECASE)
                 screen_id = screen_id_match.group(1).upper() if screen_id_match else "Unknown"
+                if screen_id != "Unknown":
+                    all_processed_screens.add(screen_id)
                 
-                f.write(f"### Screen: {screen_id}\n")
+                screen_title = screen_titles.get(screen_id, "")
+                f.write(f"### Screen: {screen_id} ({screen_title})\n" if screen_title else f"### Screen: {screen_id}\n")
                 f.write(f"- **URL Path:** {url_path}\n")
                 
                 # Try to parse the corresponding ASPX file from disk for deep UI context
@@ -133,6 +231,12 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
                     if ui_data["graph"] != "Unknown":
                         f.write(f"- **Backend Graph (BLC):** `{ui_data['graph']}`\n")
                         
+                    if ui_data["containers"]:
+                        f.write(f"- **UI Containers & Panels:** {', '.join(ui_data['containers'])}\n")
+                        
+                    if ui_data["aliases"]:
+                        f.write(f"- **Screen Aliases & Keywords:** {', '.join(ui_data['aliases'])}\n")
+                        
                     if ui_data["tabs"]:
                         f.write(f"- **Tabs:** {', '.join(ui_data['tabs'])}\n")
                         
@@ -149,12 +253,48 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
                                 f.write(f"  - {display_name} (`{field_name}`)\n")
                             else:
                                 f.write(f"  - `{field_name}`\n")
+                                
+                    wf_rules = screen_workflows.get(screen_id, [])
+                    if wf_rules:
+                        f.write("- **Workflow States & UI Restrictions:**\n")
+                        for r in wf_rules[:50]:
+                            f.write(f"{r}\n")
+                        if len(wf_rules) > 50:
+                            f.write(f"  - *(... and {len(wf_rules) - 50} additional state/action rules)*\n")
+                            
+                    sec_rules = screen_security.get(screen_id, [])
+                    if sec_rules:
+                        f.write("- **Role-Based Access Rights & Security:**\n")
+                        for sr in sec_rules[:30]:
+                            f.write(f"{sr}\n")
                 else:
                     f.write(f"- *(ASPX file not found in package for deeper UI parsing)*\n")
                     
                 f.write("\n")
         else:
             f.write("No custom pages defined.\n\n")
+
+        # Check for screen customizations/extensions without Page/ASPX tags
+        other_screens = sorted(list((set(screen_workflows.keys()) | set(screen_security.keys()) | set(screen_titles.keys())) - all_processed_screens))
+        for s_id in other_screens:
+            if not s_id or len(s_id) < 6:
+                continue
+            wf_rules = screen_workflows.get(s_id, [])
+            sec_rules = screen_security.get(s_id, [])
+            screen_title = screen_titles.get(s_id, "")
+            if wf_rules or sec_rules or screen_title:
+                f.write(f"### Screen Customization / Extension: {s_id}" + (f" ({screen_title})\n" if screen_title else "\n"))
+                if wf_rules:
+                    f.write("- **Workflow States & UI Restrictions:**\n")
+                    for r in wf_rules[:50]:
+                        f.write(f"{r}\n")
+                    if len(wf_rules) > 50:
+                        f.write(f"  - *(... and {len(wf_rules) - 50} additional state/action rules)*\n")
+                if sec_rules:
+                    f.write("- **Role-Based Access Rights & Security:**\n")
+                    for sr in sec_rules[:30]:
+                        f.write(f"{sr}\n")
+                f.write("\n")
 
         # ── 2. Database Schema Changes ───────────────────────────────────────
         f.write("## 2. Database Schema Changes\n")
@@ -257,7 +397,7 @@ def run(input_path: str) -> None:
         project_name = project_name.split("[")[0].strip()
 
         tmp_dir = tempfile.mkdtemp(prefix="acubot_cust_")
-        print(f"  Extracting ZIP → {tmp_dir}")
+        print(f"  Extracting ZIP -> {tmp_dir}")
         with zipfile.ZipFile(input_path, "r") as zf:
             zf.extractall(tmp_dir)
         search_root = tmp_dir
@@ -299,15 +439,15 @@ def run(input_path: str) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Acumatica Customization → Acubot Spec Generator")
+        print("Acumatica Customization -> Acubot Spec Generator")
         print("=" * 50)
         print()
         print("Usage:")
         print("  python parse_customization.py <path>")
         print()
         print("Where <path> is either:")
-        print("  • A .zip file exported from Acumatica  (e.g. MyProject.zip)")
-        print("  • A folder containing a project.xml    (e.g. ./MyProject/)")
+        print("  * A .zip file exported from Acumatica  (e.g. MyProject.zip)")
+        print("  * A folder containing a project.xml    (e.g. ./MyProject/)")
         print()
         print("The generated Markdown file will be saved in the current directory.")
         sys.exit(0)

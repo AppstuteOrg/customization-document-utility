@@ -63,8 +63,12 @@ The utility reads your `project.xml` and deeply scans any custom `.aspx` files t
 
 | Section | What It Captures |
 |---------|-----------------|
-| **Custom Screens & UI Interfaces** | All custom ASPX pages, URL paths, Backend Graphs (BLCs), Tabs, and Toolbar Actions |
-| **UI Fields & Mappings** | Deep extraction of UI fields from the ASPX, mapped to their human-readable Display Names from the XML |
+| **Custom Screens & UI Interfaces** | All custom ASPX pages, URL paths, Sitemap titles, Backend Graphs (BLCs), Tabs, and Toolbar Actions |
+| **UI Containers & Layouts** | Form views (`PXFormView`), grids (`PXGrid`), panels (`PXPanel`), and tabs to show visual structure |
+| **Workflow States & UI Restrictions** | State rules, hidden/disabled field overrides, required conditions, and state transitions |
+| **Role-Based Access Rights & Security** | Security roles and specific access rights (Revoked, View Only, Edit, Insert, Full Access) |
+| **Screen Aliases & Keywords** | Natural language terminology automatically indexed for enhanced AI semantic search |
+| **UI Fields & Mappings** | Deep extraction of UI fields from ASPX, mapped to human-readable Display Names from XML |
 | **Database Schema Changes** | New tables and fields (DAC extensions) with data types |
 | **Screen Automations & Backend** | How custom fields map to specific backend objects |
 | **Source Files** | DLLs, C# files, and ASPX pages included in the package |
@@ -131,13 +135,17 @@ Then upload all the generated `Spec_*.md` files to Acubot. Each customization's 
 
 The script uses a hybrid parsing approach:
 
-1. **Deep UI Parsing**: It uses regular expressions to scan the physical `.aspx` files in the package to extract precise UI structure (`PXDataSource`, `PXTabItem`, `DataField`, `PXToolBarButton`).
-2. **XML Cross-Referencing**: It uses Python's built-in `xml.etree.ElementTree` to parse the Acumatica customization `project.xml` using XPath selectors:
-   - `.//Page` → Custom screen definitions and routing paths
-   - `.//Table` + `.//Column` → DAC extensions and database field definitions
-   - `.//Automation` + `.//Field` → UI field mappings to resolve raw fields into human-readable names
-   - `.//File` → Embedded source files (DLLs, ASPX, C#)
-   - `.//row[@Name]` → Generic Inquiries and Business Events
+1. **Deep UI Parsing**: It uses regular expressions to scan physical `.aspx` files in the package to extract precise UI layout structures (`PXDataSource`, `PXFormView`, `PXGrid`, `PXPanel`, `PXTabItem`, `DataField`, `PXToolBarButton`) and generates keyword indexing aliases.
+2. **Universal XML Scanning**: It scans all XML files in the customization package to extract:
+   - Sitemap titles and routing paths
+   - Workflow state restrictions and UI automation rules (`StateID`, `ActionName`, hidden/disabled field overrides)
+   - Security role access rights and permissions across screens
+3. **XML Cross-Referencing**: It parses `project.xml` using XPath selectors:
+   - `.//Page` -> Custom screen definitions
+   - `.//Table` + `.//Column` -> DAC extensions and database field definitions
+   - `.//Automation` + `.//Field` -> UI field mappings to resolve raw fields into human-readable names
+   - `.//File` -> Embedded source files (DLLs, ASPX, C#)
+   - `.//row[@Name]` -> Generic Inquiries and Business Events
 
 The output is intentionally structured as Markdown headings and bullet points — this format is optimized for Acubot's AI extraction pipeline, which processes the document into a searchable knowledge graph.
 
