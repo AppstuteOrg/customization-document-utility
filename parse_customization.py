@@ -19,6 +19,51 @@ import zipfile
 import tempfile
 import shutil
 import re
+from typing import Dict, List, Tuple, Optional, Set
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Product Version Mapping
+# ──────────────────────────────────────────────────────────────────────────────
+
+def map_product_version_to_release(product_version: Optional[str]) -> Optional[str]:
+    """Algorithmic mapping of Acumatica product-version (e.g. '25.100') to release string (e.g. '2025 R1')."""
+    if not product_version:
+        return None
+    parts = product_version.strip().split(".")
+    if len(parts) >= 2:
+        major, minor = parts[0], parts[1]
+        try:
+            major_int = int(major)
+            year = f"20{major_int}" if major_int < 100 else str(major_int)
+            release = "R1" if minor.startswith("1") else ("R2" if minor.startswith("2") else "")
+            if release:
+                return f"{year} {release}"
+        except ValueError:
+            pass
+    return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Field Validation Rule Inference
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _infer_field_validation_rule(field_name: str, field_type: str, context_name: str) -> str:
+    """Infer basic business validation constraints based on field names and data types."""
+    fn_lower = field_name.lower()
+    rules = []
+    
+    if any(k in fn_lower for k in ("amount", "qty", "quantity", "price", "cost", "total", "val")):
+        if "uint" in field_type.lower() or "positive" in fn_lower:
+            rules.append("Validation Rule: Must be > 0 (strictly positive)")
+        else:
+            rules.append("Validation Rule: Must be >= 0 (non-negative)")
+    elif any(k in fn_lower for k in ("date", "time")) and "update" not in fn_lower:
+        rules.append("Date Constraint: Valid date format required")
+        
+    if rules:
+        return " [" + "; ".join(rules) + "]"
+    return ""
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -88,6 +133,7 @@ def _parse_aspx_ui(aspx_path: str) -> dict:
         
     return ui_data
 
+
 # ──────────────────────────────────────────────────────────────────────────────
 # XML → Markdown Extraction
 # ──────────────────────────────────────────────────────────────────────────────
@@ -99,6 +145,9 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
     """
     tree = ET.parse(xml_path)
     root = tree.getroot()
+
+    product_ver = root.attrib.get("product-version", "")
+    detected_version = map_product_version_to_release(product_ver)
 
     # Build Field Display Name lookup from Automations
     automation_fields = {}
@@ -116,13 +165,41 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
             if field_name and display_name:
                 automation_fields[screen_id][field_name] = display_name
 
+    # Build global screen ID -> graph name lookup from XML elements (<SiteMap>, <SiteMapNode>, <AUSchedule>, etc.)
+    screen_graph_map: Dict[str, str] = {}
+    for elem in root.findall(".//*"):
+        s_id = elem.get("ScreenID") or elem.get("screenID") or elem.get("screen") or elem.get("Screen")
+        g_name = elem.get("GraphName") or elem.get("graphName") or elem.get("Graph") or elem.get("graph") or elem.get("TypeName")
+        if s_id and g_name:
+            screen_graph_map[s_id.upper()] = g_name.split('.')[-1]
+
+    # Discover screens from <Page>, <File>, and physical disk ASPX files
+    screen_map: Dict[str, str] = {}
+    for p in root.findall(".//Page"):
+        path = p.get("path", "")
+        m = re.search(r'([a-zA-Z0-9]+)\.aspx$', path, re.IGNORECASE)
+        if m:
+            screen_map.setdefault(m.group(1).upper(), path)
+    for f in root.findall(".//File"):
+        path = f.get("AppRelativePath", "") or f.get("Path", "")
+        m = re.search(r'([a-zA-Z0-9]+)\.aspx$', path, re.IGNORECASE)
+        if m:
+            screen_map.setdefault(m.group(1).upper(), "~/" + path.replace("\\", "/"))
+    for dp, _, fns in os.walk(base_dir):
+        for fn in fns:
+            if fn.lower().endswith(".aspx"):
+                m = re.search(r'([a-zA-Z0-9]+)\.aspx$', fn, re.IGNORECASE)
+                if m:
+                    rel_path = os.path.relpath(os.path.join(dp, fn), base_dir)
+                    screen_map.setdefault(m.group(1).upper(), "~/" + rel_path.replace("\\", "/"))
+
     # ── Universal XML Scanner for Screen Metadata, Workflow Rules & Security Rights ──
-    screen_titles = {}
-    screen_workflows = {}
-    screen_security = {}
+    screen_titles: Dict[str, str] = {}
+    screen_workflows: Dict[str, List[str]] = {}
+    screen_security: Dict[str, List[str]] = {}
     rights_map = {"0": "Revoked (No Access)", "1": "View Only", "2": "Edit", "3": "Insert", "4": "Delete / Granted (Full Access)"}
 
-    def _crawl_xml_node(node, current_screen=""):
+    def _crawl_xml_node(node: ET.Element, current_screen: str = ""):
         s_id = (node.get("ScreenID") or node.get("screenID") or node.get("Screen") or node.get("screen") or node.get("NodeID") or "").upper()
         active_screen = s_id if (s_id and len(s_id) >= 6) else current_screen
         tag_lower = node.tag.split('}')[-1].lower()
@@ -188,185 +265,217 @@ def parse_project_xml(xml_path: str, output_path: str, project_name: str, base_d
                 except Exception:
                     pass
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(f"# Acumatica Customization Specification: {project_name}\n\n")
-        f.write(
-            f"This document provides the technical specifications and structural "
-            f"modifications introduced by the **{project_name}** customization "
-            f"package in Acumatica.\n\n"
-        )
+    lines = []
+    lines.append(f"# Acumatica Customization Specification: {project_name}\n")
+    if detected_version:
+        lines.append(f"**Detected Acumatica Version:** {detected_version} (Product Version: {product_ver})\n")
+    lines.append(
+        f"This document provides the technical specifications and structural "
+        f"modifications introduced by the **{project_name}** customization "
+        f"package in Acumatica.\n"
+    )
 
-        # ── 1. Custom Screens & UI Extensibility ─────────────────────────────
-        f.write("## 1. Custom Screens & UI Interfaces\n")
-        all_processed_screens = set()
-        pages = root.findall(".//Page")
-        if pages:
-            for p in pages:
-                url_path = p.get("path", "Unknown")
-                
-                # Extract screen ID from path (e.g. ~/pages/zw/zwfc1010.aspx -> ZWFC1010)
-                screen_id_match = re.search(r'([a-zA-Z0-9]+)\.aspx$', url_path, re.IGNORECASE)
-                screen_id = screen_id_match.group(1).upper() if screen_id_match else "Unknown"
-                if screen_id != "Unknown":
-                    all_processed_screens.add(screen_id)
-                
-                screen_title = screen_titles.get(screen_id, "")
-                f.write(f"### Screen: {screen_id} ({screen_title})\n" if screen_title else f"### Screen: {screen_id}\n")
-                f.write(f"- **URL Path:** {url_path}\n")
-                
-                # Try to parse the corresponding ASPX file from disk for deep UI context
-                aspx_file_path = os.path.join(base_dir, url_path.replace("~/", "").replace("/", os.sep))
-                
-                if not os.path.exists(aspx_file_path) and screen_id_match:
-                    aspx_filename = screen_id_match.group(0)
-                    for dp, _, fns in os.walk(base_dir):
-                        for fn in fns:
-                            if fn.lower() == aspx_filename.lower():
-                                aspx_file_path = os.path.join(dp, fn)
-                                break
-                
-                if os.path.exists(aspx_file_path):
-                    ui_data = _parse_aspx_ui(aspx_file_path)
-                    
-                    if ui_data["graph"] != "Unknown":
-                        f.write(f"- **Backend Graph (BLC):** `{ui_data['graph']}`\n")
-                        
-                    if ui_data["containers"]:
-                        f.write(f"- **UI Containers & Panels:** {', '.join(ui_data['containers'])}\n")
-                        
-                    if ui_data["aliases"]:
-                        f.write(f"- **Screen Aliases & Keywords:** {', '.join(ui_data['aliases'])}\n")
-                        
-                    if ui_data["tabs"]:
-                        f.write(f"- **Tabs:** {', '.join(ui_data['tabs'])}\n")
-                        
-                    if ui_data["actions"]:
-                        f.write(f"- **Toolbar Actions / Commands:** {', '.join(ui_data['actions'])}\n")
-                        
-                    if ui_data["fields"]:
-                        f.write(f"- **UI Fields (Extracted from screen):**\n")
-                        screen_auto_fields = automation_fields.get(screen_id, {})
-                        for field_name in ui_data["fields"]:
-                            # Try to map human readable display name from automation
-                            display_name = screen_auto_fields.get(field_name, field_name)
-                            if display_name != field_name:
-                                f.write(f"  - {display_name} (`{field_name}`)\n")
-                            else:
-                                f.write(f"  - `{field_name}`\n")
-                                
-                    wf_rules = screen_workflows.get(screen_id, [])
-                    if wf_rules:
-                        f.write("- **Workflow States & UI Restrictions:**\n")
-                        for r in wf_rules[:50]:
-                            f.write(f"{r}\n")
-                        if len(wf_rules) > 50:
-                            f.write(f"  - *(... and {len(wf_rules) - 50} additional state/action rules)*\n")
-                            
-                    sec_rules = screen_security.get(screen_id, [])
-                    if sec_rules:
-                        f.write("- **Role-Based Access Rights & Security:**\n")
-                        for sr in sec_rules[:30]:
-                            f.write(f"{sr}\n")
-                else:
-                    f.write(f"- *(ASPX file not found in package for deeper UI parsing)*\n")
-                    
-                f.write("\n")
-        else:
-            f.write("No custom pages defined.\n\n")
+    # ── 1. Custom Screens & UI Extensibility ─────────────────────────────
+    lines.append("## 1. Custom Screens & UI Interfaces")
+    all_processed_screens = set()
 
-        # Check for screen customizations/extensions without Page/ASPX tags
-        other_screens = sorted(list((set(screen_workflows.keys()) | set(screen_security.keys()) | set(screen_titles.keys())) - all_processed_screens))
-        for s_id in other_screens:
-            if not s_id or len(s_id) < 6:
-                continue
-            wf_rules = screen_workflows.get(s_id, [])
-            sec_rules = screen_security.get(s_id, [])
-            screen_title = screen_titles.get(s_id, "")
-            if wf_rules or sec_rules or screen_title:
-                f.write(f"### Screen Customization / Extension: {s_id}" + (f" ({screen_title})\n" if screen_title else "\n"))
-                if wf_rules:
-                    f.write("- **Workflow States & UI Restrictions:**\n")
-                    for r in wf_rules[:50]:
-                        f.write(f"{r}\n")
-                    if len(wf_rules) > 50:
-                        f.write(f"  - *(... and {len(wf_rules) - 50} additional state/action rules)*\n")
-                if sec_rules:
-                    f.write("- **Role-Based Access Rights & Security:**\n")
-                    for sr in sec_rules[:30]:
-                        f.write(f"{sr}\n")
-                f.write("\n")
-
-        # ── 2. Database Schema Changes ───────────────────────────────────────
-        f.write("## 2. Database Schema Changes\n")
-        tables = root.findall(".//Table")
-        if tables:
-            for t in tables:
-                table_name = t.get("TableName", "Unknown")
-                f.write(f"### Table: {table_name}\n")
-                columns = t.findall(".//Column")
-                for c in columns:
-                    col_name = c.get("ColumnName", "Unknown")
-                    col_type = c.get("ColumnType", "Unknown")
-                    f.write(f"- Field: `{col_name}` (Type: {col_type})\n")
-                f.write("\n")
-        else:
-            f.write("No database schema changes defined.\n\n")
-
-        # ── 3. Screen Automations & Fields ───────────────────────────────────
-        f.write("## 3. Screen Automations & Backend Mappings\n")
-        automations = root.findall(".//Automation")
-        if automations:
-            for a in automations:
-                screen = a.get("screen", "Unknown")
-                f.write(f"### Automation for Screen: {screen}\n")
-                fields = a.findall(".//Field")
-                for field in fields:
-                    display_name = field.get("DisplayName", "")
-                    field_name = field.get("FieldName", "")
-                    obj_name = field.get("ObjectName", "")
-                    f.write(f"- {display_name} (`{field_name}`) in `{obj_name}`\n")
-                f.write("\n")
-        else:
-            f.write("No screen automations defined.\n\n")
-
-        # ── 4. Source Files ──────────────────────────────────────────────────
-        f.write("## 4. Source Files & DLLs\n")
-        files = root.findall(".//File")
-        if files:
-            for file_node in files:
-                path = file_node.get("AppRelativePath", "Unknown")
-                f.write(f"- {path}\n")
-            f.write("\n")
-        else:
-            f.write("No source files defined.\n\n")
-
-        # ── 5. Generic Inquiries & Business Events ───────────────────────────
-        f.write("## 5. Generic Inquiries & Business Events\n")
-        gis = root.findall(".//row[@Name]")
-        found_gi = False
-        for gi in gis:
-            name = gi.get("Name", "")
-            screen_id = gi.get("ScreenID", "")
-            if name and screen_id:
-                f.write(f"### Generic Inquiry: {name} (Screen: {screen_id})\n")
-                found_gi = True
-                
-        if not found_gi:
-            f.write("No generic inquiries or business events defined.\n")
+    if screen_map:
+        for screen_id, url_path in sorted(screen_map.items()):
+            all_processed_screens.add(screen_id)
+            screen_title = screen_titles.get(screen_id, "")
+            if screen_title:
+                lines.append(f"### Screen: {screen_id} ({screen_title})")
+            else:
+                lines.append(f"### Screen: {screen_id}")
+            lines.append(f"- **URL Path:** {url_path}")
             
-        events = root.findall(".//BPEvent/row")
-        if events:
-            for ev in events:
-                name = ev.get("Name", "")
-                screen_id = ev.get("ScreenID", "")
-                desc = ev.get("Description", "")
-                if name:
-                    f.write(f"### Business Event: {name}\n")
-                    if screen_id:
-                        f.write(f"- **Trigger Screen:** {screen_id}\n")
-                    if desc:
-                        f.write(f"- **Description:** {desc}\n")
-        f.write("\n")
+            # Try to parse the corresponding ASPX file from disk for deep UI context
+            aspx_file_path = os.path.join(base_dir, url_path.replace("~/", "").replace("/", os.sep))
+            
+            if not os.path.exists(aspx_file_path):
+                aspx_filename = f"{screen_id}.aspx"
+                for dp, _, fns in os.walk(base_dir):
+                    for fn in fns:
+                        if fn.lower() == aspx_filename.lower():
+                            aspx_file_path = os.path.join(dp, fn)
+                            break
+            
+            ui_data = {"graph": "Unknown", "tabs": [], "fields": [], "actions": [], "containers": [], "aliases": []}
+            if os.path.exists(aspx_file_path):
+                ui_data = _parse_aspx_ui(aspx_file_path)
+
+            graph_val = ui_data.get("graph")
+            graph_name: Optional[str] = str(graph_val) if graph_val and graph_val != "Unknown" and isinstance(graph_val, str) else None
+            if not graph_name and screen_id in screen_graph_map:
+                graph_name = str(screen_graph_map[screen_id])
+                
+            if graph_name:
+                lines.append(f"- **Backend Graph (BLC):** `{graph_name}`")
+                
+            if ui_data["containers"]:
+                lines.append(f"- **UI Containers & Panels:** {', '.join(ui_data['containers'])}")
+
+            # Generate dynamic vocabulary keyword aliases
+            alias_words = set()
+            if screen_title:
+                alias_words.add(screen_title)
+                for word in re.findall(r'[a-zA-Z0-9]+', screen_title):
+                    if len(word) > 2:
+                        alias_words.add(word)
+            if graph_name:
+                alias_words.add(str(graph_name))
+                words = re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|[0-9]+', str(graph_name))
+                for w in words:
+                    if len(w) > 2 and w.lower() not in ('maint', 'entry', 'process', 'inq', 'enq', 'ext'):
+                        alias_words.add(w)
+            alias_words.add(screen_id)
+            if ui_data.get("aliases"):
+                alias_words.update(ui_data["aliases"])
+            if alias_words:
+                lines.append(f"- **Screen Aliases & Keywords:** {', '.join(sorted(alias_words))}")
+                
+            if ui_data["tabs"]:
+                lines.append(f"- **Tabs:** {', '.join(ui_data['tabs'])}")
+                
+            if ui_data["actions"]:
+                lines.append(f"- **Toolbar Actions / Commands:** {', '.join(ui_data['actions'])}")
+                
+            if ui_data["fields"]:
+                lines.append(f"- **UI Fields (Extracted from screen):**")
+                screen_auto_fields = automation_fields.get(screen_id, {})
+                for field_name in ui_data["fields"]:
+                    display_name = screen_auto_fields.get(field_name, field_name)
+                    val_rule = _infer_field_validation_rule(field_name, "", graph_name or screen_id)
+                    if display_name != field_name:
+                        lines.append(f"  - **{display_name}** (`{field_name}`){val_rule}")
+                    else:
+                        lines.append(f"  - `{field_name}`{val_rule}")
+                        
+            wf_rules = screen_workflows.get(screen_id, [])
+            if wf_rules:
+                lines.append("- **Workflow States & UI Restrictions:**")
+                lines.extend(wf_rules[:50])
+                if len(wf_rules) > 50:
+                    lines.append(f"  - *(... and {len(wf_rules) - 50} additional state/action rules)*")
+                    
+            sec_rules = screen_security.get(screen_id, [])
+            if sec_rules:
+                lines.append("- **Role-Based Access Rights & Security:**")
+                lines.extend(sec_rules[:30])
+                
+            if not os.path.exists(aspx_file_path):
+                lines.append(f"- *(ASPX file not found in package for deeper UI parsing)*")
+                
+            lines.append("")
+    else:
+        lines.append("No custom pages defined.\n")
+
+    # Check for screen customizations/extensions without Page/ASPX tags
+    other_screens = sorted(list((set(screen_workflows.keys()) | set(screen_security.keys()) | set(screen_titles.keys())) - all_processed_screens))
+    for s_id in other_screens:
+        if not s_id or len(s_id) < 6:
+            continue
+        wf_rules = screen_workflows.get(s_id, [])
+        sec_rules = screen_security.get(s_id, [])
+        screen_title = screen_titles.get(s_id, "")
+        if wf_rules or sec_rules or screen_title:
+            lines.append(f"### Screen Customization / Extension: {s_id}" + (f" ({screen_title})" if screen_title else ""))
+            if s_id in screen_graph_map:
+                lines.append(f"- **Backend Graph (BLC):** `{screen_graph_map[s_id]}`")
+
+            alias_words = {s_id}
+            if screen_title:
+                alias_words.add(screen_title)
+                for word in re.findall(r'[a-zA-Z0-9]+', screen_title):
+                    if len(word) > 2:
+                        alias_words.add(word)
+            lines.append(f"- **Screen Aliases & Keywords:** {', '.join(sorted(alias_words))}")
+
+            if wf_rules:
+                lines.append("- **Workflow States & UI Restrictions:**")
+                lines.extend(wf_rules[:50])
+                if len(wf_rules) > 50:
+                    lines.append(f"  - *(... and {len(wf_rules) - 50} additional state/action rules)*")
+            if sec_rules:
+                lines.append("- **Role-Based Access Rights & Security:**")
+                lines.extend(sec_rules[:30])
+            lines.append("")
+
+    # ── 2. Database Schema Changes ───────────────────────────────────────
+    lines.append("## 2. Database Schema Changes")
+    tables = root.findall(".//Table")
+    if tables:
+        for t in tables:
+            table_name = t.get("TableName", "Unknown")
+            lines.append(f"### Table: {table_name}")
+            columns = t.findall(".//Column")
+            for c in columns:
+                col_name = c.get("ColumnName", "Unknown")
+                col_type = c.get("ColumnType", "Unknown")
+                lines.append(f"- Field: `{col_name}` (Type: {col_type})")
+            lines.append("")
+    else:
+        lines.append("No database schema changes defined.\n")
+
+    # ── 3. Screen Automations & Fields ───────────────────────────────────
+    lines.append("## 3. Screen Automations & Backend Mappings")
+    automations = root.findall(".//Automation")
+    if automations:
+        for a in automations:
+            screen = a.get("screen", "Unknown")
+            lines.append(f"### Automation for Screen: {screen}")
+            fields = a.findall(".//Field")
+            for field in fields:
+                display_name = field.get("DisplayName", "")
+                field_name = field.get("FieldName", "")
+                obj_name = field.get("ObjectName", "")
+                lines.append(f"- {display_name} (`{field_name}`) in `{obj_name}`")
+            lines.append("")
+    else:
+        lines.append("No screen automations defined.\n")
+
+    # ── 4. Source Files ──────────────────────────────────────────────────
+    lines.append("## 4. Source Files & DLLs")
+    files = root.findall(".//File")
+    if files:
+        for file_node in files:
+            path = file_node.get("AppRelativePath", "Unknown")
+            lines.append(f"- {path}")
+        lines.append("")
+    else:
+        lines.append("No source files defined.\n")
+
+    # ── 5. Generic Inquiries & Business Events ───────────────────────────
+    lines.append("## 5. Generic Inquiries & Business Events")
+    gis = root.findall(".//row[@Name]")
+    found_gi = False
+    for gi in gis:
+        name = gi.get("Name", "")
+        screen_id = gi.get("ScreenID", "")
+        if name and screen_id:
+            lines.append(f"### Generic Inquiry: {name} (Screen: {screen_id})")
+            found_gi = True
+            
+    if not found_gi:
+        lines.append("No generic inquiries or business events defined.")
+        
+    events = root.findall(".//BPEvent/row")
+    if events:
+        for ev in events:
+            name = ev.get("Name", "")
+            screen_id = ev.get("ScreenID", "")
+            desc = ev.get("Description", "")
+            if name:
+                lines.append(f"### Business Event: {name}")
+                if screen_id:
+                    lines.append(f"- **Trigger Screen:** {screen_id}")
+                if desc:
+                    lines.append(f"- **Description:** {desc}")
+    lines.append("")
+
+    content = "\n".join(lines)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(content)
 
     return os.path.abspath(output_path)
 

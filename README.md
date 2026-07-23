@@ -136,12 +136,13 @@ Then upload all the generated `Spec_*.md` files to Acubot. Each customization's 
 The script uses a hybrid parsing approach:
 
 1. **Deep UI Parsing**: It uses regular expressions to scan physical `.aspx` files in the package to extract precise UI layout structures (`PXDataSource`, `PXFormView`, `PXGrid`, `PXPanel`, `PXTabItem`, `DataField`, `PXToolBarButton`) and generates keyword indexing aliases.
-2. **Universal XML Scanning**: It scans all XML files in the customization package to extract:
+2. **Universal XML Scanning & Version Mapping**: It parses `product-version` attributes from `project.xml` to algorithmically map target Acumatica releases (e.g. `2025 R1`) and scans XML files across the customization package to extract:
+   - Backend Graph (BLC) class names across `<SiteMap>`, `<SiteMapNode>`, `<AUSchedule>`, and automation elements
    - Sitemap titles and routing paths
    - Workflow state restrictions and UI automation rules (`StateID`, `ActionName`, hidden/disabled field overrides)
    - Security role access rights and permissions across screens
 3. **XML Cross-Referencing**: It parses `project.xml` using XPath selectors:
-   - `.//Page` -> Custom screen definitions
+   - `.//Page`, `.//File`, and physical `.aspx` paths -> Custom screen definitions and screen map
    - `.//Table` + `.//Column` -> DAC extensions and database field definitions
    - `.//Automation` + `.//Field` -> UI field mappings to resolve raw fields into human-readable names
    - `.//File` -> Embedded source files (DLLs, ASPX, C#)
